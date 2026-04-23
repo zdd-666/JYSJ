@@ -1,0 +1,2259 @@
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import {
+  ClipboardList, Search, Users,
+  FileText, Loader2, Upload, FileUp, PencilLine,
+  Briefcase, Video, Sparkles,
+  Target, Eye, Smile,
+  CheckCircle2, Plus, Trash2, BarChart3, Activity,
+  ChevronDown, ChevronRight, AlertCircle, TrendingUp, TrendingDown, Minus,
+  Zap, Lightbulb, AlertTriangle, CheckCircle, XCircle, CircleDot,
+  SlidersHorizontal, ArrowUp, ClipboardPaste, FileOutput, Layers, X
+} from 'lucide-react'
+import { apiGet, fetchStream } from '../api/client'
+import StreamingOutput from '../components/StreamingOutput'
+import KnowledgeDebugPanel from '../components/KnowledgeDebugPanel'
+
+
+// ==================== 类型定义 ====================
+
+interface PlanOption {
+  plan_id: string; activity_name: string; activity_type: string;
+  budget: number; objective?: string; objective_desc?: string;
+  activity_time?: string; location?: string;
+  target_audience?: string;
+  objective_metrics?: Record<string, any>;
+  funnel_data?: Record<string, any>;
+}
+
+interface FieldDef {
+  key: string; label: string; placeholder?: string; unit?: string;
+  field_type?: string; options?: string[]; required?: boolean; default_value?: any;
+}
+
+interface FormulaDef {
+  result_label: string; formula: string; display_format: string;
+}
+
+interface TypeFieldConfigV2 {
+  activity_type: string; type_name: string; type_description: string;
+  icon: string; color: string;
+  fields: FieldDef[];
+  target_fields: FieldDef[];
+  process_fields: FieldDef[];
+  formulas: FormulaDef[];
+}
+
+interface ReviewSchemaData {
+  activity_types: TypeFieldConfigV2[];
+  universal_fields: FieldDef[];
+  feedback_options: string[];
+}
+
+interface CustomMetricItem {
+  id: string; name: string; value: string; unit: string; note: string; include_in_analysis: boolean;
+}
+
+type SourceType = 'select' | 'manual' | 'upload'
+
+interface ComparisonRow {
+  key: string;
+  label: string;
+  target: string;
+  actual: string;
+  rate: number | null;
+  status: 'achieved' | 'close' | 'below' | 'no_data';
+  unit: string;
+}
+
+interface ProcessObsItem {
+  status: 'exceeded' | 'met' | 'slightly_below' | 'below';
+  note: string;
+}
+
+interface FollowUpData {
+  executed: boolean;
+  completion_rate: string;
+  cycle_days: string;
+  conversion_status: string;
+}
+
+interface FileUploadData {
+  name: string;
+  content: string;
+  status: 'uploading' | 'parsing' | 'parsed' | 'error';
+  parsed_fields: string[];
+  field_mapping: Record<string, string>;
+}
+
+interface ReadinessInfo {
+  score: number
+  level: 'empty' | 'basic' | 'good' | 'excellent'
+  suggestions: string[]
+  completed: string[]
+}
+
+interface MetricDiagnosis {
+  key: string
+  label: string
+  value: number
+  threshold: number
+  status: 'good' | 'warning' | 'critical'
+  message: string
+}
+
+interface AttributionItem {
+  category: string
+  factor: string
+  description: string
+}
+
+type OutputType = 'summary' | 'detailed' | 'presentation'
+
+
+// ==================== 图标映射 ====================
+
+const ICON_MAP: Record<string, React.ElementType> = {
+  users: Users, video: Video, briefcase: Briefcase, sparkles: Sparkles,
+}
+
+const COLOR_MAP: Record<string, { bg: string; border: string; text: string; shadow: string; light: string }> = {
+  indigo:   { bg: 'bg-indigo-50', border: 'border-indigo-500', text: 'text-indigo-700', shadow: 'shadow-indigo-100', light: 'bg-indigo-50/30' },
+  rose:     { bg: 'bg-rose-50', border: 'border-rose-500', text: 'text-rose-700', shadow: 'shadow-rose-100', light: 'bg-rose-50/30' },
+  amber:    { bg: 'bg-amber-50', border: 'border-amber-500', text: 'text-amber-700', shadow: 'shadow-amber-100', light: 'bg-amber-50/30' },
+  emerald:  { bg: 'bg-emerald-50', border: 'border-emerald-500', text: 'text-emerald-700', shadow: 'shadow-emerald-100', light: 'bg-emerald-50/30' },
+}
+
+const QUICK_SECTIONS = ['basic', 'funnel']
+const ADVANCED_SECTIONS = ['comparison', 'process', 'feedback', 'attribution', 'plan', 'custom']
+
+const FUNNEL_TEMPLATES: Record<string, { steps: string[]; labels: string[] }[]> = {
+  salon: [
+    { steps: ['signups', 'attendees', 'leads', 'conversions'], labels: ['报名', '到场', '留资', '成交'] },
+  ],
+  livestream: [
+    { steps: ['reservations', 'viewers', 'interactions', 'leads', 'conversions'], labels: ['预约', '观看', '互动', '留资', '成交'] },
+  ],
+  investment: [
+    { steps: ['invitations', 'signups', 'attendees', 'prospects', 'signed_deals'], labels: ['邀约', '报名', '到场', '意向', '签约'] },
+  ],
+  general: [
+    { steps: ['participants', 'conversion_result'], labels: ['参与', '转化'] },
+  ],
+}
+
+const ATTRIBUTION_CATEGORIES = [
+  { key: 'traffic', label: '流量/邀约', factors: ['渠道质量差', '邀约话术不精准', '预热不足', '时间选择不当'] },
+  { key: 'content', label: '内容/产品', factors: ['内容吸引力不足', '产品力不够', '差异化不明显', '定价问题'] },
+  { key: 'execution', label: '执行/体验', factors: ['流程混乱', '现场管理不到位', '技术支持问题', '人员配合不足'] },
+  { key: 'conversion', label: '转化/跟进', factors: ['销售承接慢', '跟进话术不统一', '缺少逼单策略', '客户分层不清'] },
+]
+
+
+// ==================== 主组件 ====================
+
+const ReviewPage: React.FC = () => {
+  // ---- 模式切换 ----
+  const [mode, setMode] = useState<'quick' | 'pro'>('quick')
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [outputType, setOutputType] = useState<OutputType>('detailed')
+
+  // ---- 状态：Schema & 类型 ----
+  const [schema, setSchema] = useState<ReviewSchemaData | null>(null)
+  const [schemaLoading, setSchemaLoading] = useState(true)
+  const [selectedTypeKey, setSelectedTypeKey] = useState<string>('')
+  const [typeConfig, setTypeConfig] = useState<TypeFieldConfigV2 | null>(null)
+
+  // ---- 状态：来源 ----
+  const [sourceType, setSourceType] = useState<SourceType>('manual')
+  const [plans, setPlans] = useState<PlanOption[]>([])
+  const [selectedPlanId, setSelectedPlanId] = useState('')
+  const [selectedPlanDetail, setSelectedPlanDetail] = useState<any>(null)
+
+  // ---- 状态：表单数据 ----
+  const [universalData, setUniversalData] = useState<Record<string, string>>({})
+  const [targetData, setTargetData] = useState<Record<string, string>>({})
+  const [metricsData, setMetricsData] = useState<Record<string, string>>({})
+  const [processObs, setProcessObs] = useState<Record<string, string>>({})
+
+  // ---- 状态：增强反馈 ----
+  const [satOverall, setSatOverall] = useState<number | null>(null)
+  const [satContent, setSatContent] = useState<number | null>(null)
+  const [satExecution, setSatExecution] = useState<number | null>(null)
+  const [feedbackKeywords, setFeedbackKeywords] = useState<string[]>([])
+  const [positiveFb, setPositiveFb] = useState('')
+  const [negativeFb, setNegativeFb] = useState('')
+  const [highlights, setHighlights] = useState('')
+  const [mainIssues, setMainIssues] = useState('')
+  const [improveActions, setImproveActions] = useState('')
+
+  // ---- 状态：自定义指标 ----
+  const [customMetrics, setCustomMetrics] = useState<CustomMetricItem[]>([])
+  let _cmCounter = 0
+
+  // ---- 状态：文件上传（增强） ----
+  const [fileUpload, setFileUpload] = useState<FileUploadData | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  // ---- 状态：过程观察（结构化） ----
+  const [processObsStructured, setProcessObsStructured] = useState<Record<string, ProcessObsItem>>({})
+
+  // ---- 状态：会后跟进 ----
+  const [followUpData, setFollowUpData] = useState<FollowUpData>({
+    executed: false,
+    completion_rate: '',
+    cycle_days: '',
+    conversion_status: '',
+  })
+
+  // ---- 状态：模块折叠 ----
+  const [collapsedModules, setCollapsedModules] = useState<Set<string>>(new Set(ADVANCED_SECTIONS))
+
+  // ---- 状态：问题归因 ----
+  const [attributions, setAttributions] = useState<AttributionItem[]>([])
+
+  // ---- 状态：数据粘贴 ----
+  const [pasteModalOpen, setPasteModalOpen] = useState(false)
+  const [pasteContent, setPasteContent] = useState('')
+
+  // ---- 状态：输出 ----
+  const [output, setOutput] = useState('')
+  const [loading, setLoading] = useState(false)
+
+
+  // ==================== 初始化 ====================
+
+  useEffect(() => {
+    apiGet<ReviewSchemaData>('/review/schema')
+      .then(data => { setSchema(data); setSchemaLoading(false) })
+      .catch(() => setSchemaLoading(false))
+  }, [])
+
+  useEffect(() => {
+    apiGet<PlanOption[]>('/history/plans').then(setPlans).catch(console.error)
+  }, [])
+
+
+  // ==================== 类型切换联动 ====================
+
+  useEffect(() => {
+    if (!selectedTypeKey || !schema) return
+    const tc = schema.activity_types.find(t => t.activity_type === selectedTypeKey)
+    setTypeConfig(tc || null)
+    if (tc) {
+      const defaults: Record<string, string> = {}
+      tc.fields.forEach(f => {
+        if (f.default_value !== undefined && f.default_value !== null) defaults[f.key] = String(f.default_value)
+      })
+      tc.target_fields?.forEach(f => {
+        if (f.default_value !== undefined && f.default_value !== null) defaults[f.key] = String(f.default_value)
+      })
+      tc.process_fields?.forEach(f => {
+        if (f.default_value !== undefined && f.default_value !== null) defaults[f.key] = String(f.default_value)
+      })
+      setMetricsData(defaults)
+      setTargetData({})
+      setProcessObs({})
+    }
+  }, [selectedTypeKey, schema])
+
+  // 选择已有方案 -> 自动带出策划数据
+  useEffect(() => {
+    if (!selectedPlanId) { setSelectedPlanDetail(null); return }
+    apiGet<any>(`/review/plan-detail/${selectedPlanId}`).then(detail => {
+      setSelectedPlanDetail(detail)
+      setUniversalData(p => ({
+        ...p,
+        activity_name: detail.activity_name || p.activity_name,
+        objective: detail.objective_desc || detail.objective || p.objective,
+        activity_time: detail.activity_time || p.activity_time,
+        location: detail.location || p.location,
+        original_budget: String(detail.budget || p.original_budget),
+        target_audience: detail.target_audience || p.target_audience,
+      }))
+      if (detail.target_data && Object.keys(detail.target_data).length > 0) {
+        const mapped: Record<string, string> = {}
+        for (const [k, v] of Object.entries(detail.target_data)) {
+          if (v !== null && v !== undefined && v !== '') mapped[k] = String(v)
+        }
+        setTargetData(mapped)
+      }
+      if (detail.type_key && !selectedTypeKey) setSelectedTypeKey(detail.type_key)
+    }).catch(console.error)
+  }, [selectedPlanId])
+
+
+  // ==================== 辅助函数 ====================
+
+  const updateU = useCallback((key: string, val: string) => { setUniversalData(p => ({ ...p, [key]: val })) }, [])
+  const updateT = useCallback((key: string, val: string) => { setTargetData(p => ({ ...p, [key]: val })) }, [])
+  const updateM = useCallback((key: string, val: string) => { setMetricsData(p => ({ ...p, [key]: val })) }, [])
+  const updateP = useCallback((key: string, val: string) => { setProcessObs(p => ({ ...p, [key]: val })) }, [])
+
+  // 根据字段key解析值 - 避免深层嵌套三元表达式
+  const resolveFieldValue = useCallback((fk: string): string => {
+    if (fk.startsWith('t_')) return targetData[fk.slice(2)] || ''
+    if (fk.startsWith('m_')) return metricsData[fk.slice(2)] || ''
+    if (fk.startsWith('p_')) return processObs[fk.slice(2)] || ''
+    return universalData[fk] || ''
+  }, [targetData, metricsData, processObs, universalData])
+
+  // 根据字段key解析更新函数
+  const resolveUpdater = useCallback((fk: string): ((k: string, v: string) => void) => {
+    if (fk.startsWith('t_')) return updateT
+    if (fk.startsWith('m_')) return updateM
+    if (fk.startsWith('p_')) return updateP
+    return updateU
+  }, [updateT, updateM, updateP, updateU])
+
+  // 解析真实key
+  const resolveRealKey = useCallback((fk: string): string => {
+    if (fk.startsWith('t_') || fk.startsWith('m_') || fk.startsWith('p_')) return fk.slice(2)
+    return fk
+  }, [])
+
+  const toggleKeyword = useCallback((kw: string) => {
+    setFeedbackKeywords(prev => prev.includes(kw) ? prev.filter(k => k !== kw) : [...prev, kw])
+  }, [])
+
+  const toggleModule = useCallback((key: string) => {
+    setCollapsedModules(prev => { const n = new Set(prev); if(n.has(key))n.delete(key); else n.add(key); return n })
+  }, [])
+
+  // 自定义指标操作
+  const addCustomMetric = () => {
+    _cmCounter++
+    setCustomMetrics(prev => [...prev, {
+      id: `cm_${Date.now()}_${_cmCounter}`,
+      name: '', value: '', unit: '', note: '',
+      include_in_analysis: true
+    }])
+  }
+
+  const removeCustomMetric = (id: string) => {
+    setCustomMetrics(prev => prev.filter(m => m.id !== id))
+  }
+
+  const updateCustomMetric = (id: string, field: keyof CustomMetricItem, val: any) => {
+    setCustomMetrics(prev => prev.map(m => m.id === id ? { ...m, [field]: val } : m))
+  }
+
+  // 公式安全计算
+  const calcFormula = useCallback((formula: FormulaDef): { value: number; error: boolean } => {
+    try {
+      let expr = formula.formula
+      for (const key of Object.keys(metricsData)) {
+        const v = metricsData[key]
+        const numVal = parseFloat(v)
+        const replacement = isNaN(numVal) ? '0' : String(numVal)
+        expr = expr.replace(new RegExp(`\\{${key}\\}`, 'g'), replacement)
+      }
+      /* eslint-disable-next-line no-eval */
+      const result = eval(expr)
+      return { value: isFinite(result) ? result : 0, error: !isFinite(result) }
+    } catch {
+      return { value: 0, error: true }
+    }
+  }, [metricsData])
+
+  // 获取完成率状态提示
+  const getRateStatus = (rate: number | null, label: string): { text: string; color: string; icon: React.ElementType } => {
+    if (rate === null) return { text: '数据不足', color: 'text-slate-400', icon: Minus }
+    if (rate >= 100) return { text: '已达成', color: 'text-emerald-600', icon: TrendingUp }
+    if (rate >= 80) return { text: '接近目标', color: 'text-amber-600', icon: TrendingUp }
+    if (rate >= 60) return { text: '偏低', color: 'text-orange-600', icon: TrendingDown }
+    return { text: '较弱', color: 'text-rose-600', icon: TrendingDown }
+  }
+
+  // 获取公式解释
+  const getFormulaExplanation = (formula: FormulaDef, value: number, error: boolean): { text: string; color: string } => {
+    if (error) return { text: '无法计算（数据缺失）', color: 'text-slate-400' }
+    
+    const label = formula.result_label
+    if (label.includes('到场率')) {
+      if (value >= 85) return { text: '到场率表现优秀', color: 'text-emerald-600' }
+      if (value >= 70) return { text: '到场率中等', color: 'text-amber-600' }
+      return { text: '到场率偏低，需优化邀约策略', color: 'text-rose-600' }
+    }
+    if (label.includes('留资率')) {
+      if (value >= 60) return { text: '留资率良好', color: 'text-emerald-600' }
+      if (value >= 40) return { text: '留资率中等', color: 'text-amber-600' }
+      return { text: '留资率较弱，需优化现场引导', color: 'text-rose-600' }
+    }
+    if (label.includes('成交') || label.includes('转化')) {
+      if (value >= 30) return { text: '转化率优秀', color: 'text-emerald-600' }
+      if (value >= 15) return { text: '转化率中等', color: 'text-amber-600' }
+      return { text: '转化率较弱，需优化销售承接', color: 'text-rose-600' }
+    }
+    if (label.includes('ROI')) {
+      if (value >= 200) return { text: 'ROI表现优秀', color: 'text-emerald-600' }
+      if (value >= 100) return { text: 'ROI收支平衡', color: 'text-amber-600' }
+      return { text: 'ROI为负，需优化成本控制', color: 'text-rose-600' }
+    }
+    return { text: '', color: 'text-slate-400' }
+  }
+
+  // 构建目标/实际对比数据
+  const comparisonRows = useMemo<ComparisonRow[]>(() => {
+    if (!typeConfig || !typeConfig.target_fields) return []
+    
+    const keyMapping: Record<string, Record<string, string>> = {
+      salon: { target_signups: 'signups', target_attendees: 'attendees', target_leads: 'leads', target_conversions: 'conversions' },
+      livestream: { target_reservations: 'reservations', target_viewers: 'viewers', target_interactions: 'interactions', target_leads: 'leads', target_revenue: 'revenue' },
+      investment: { target_invitations: 'invitations', target_attendees: 'attendees', target_prospects: 'prospects', target_signed_deals: 'signed_deals', target_signed_amount: 'signed_amount' },
+      general: { target_participants: 'participants', target_conversion: 'conversion_result' },
+    }
+    
+    const mapping = keyMapping[typeConfig.activity_type] || {}
+    const rows: ComparisonRow[] = []
+    
+    for (const [targetKey, actualKey] of Object.entries(mapping)) {
+      const targetField = typeConfig.target_fields.find(f => f.key === targetKey)
+      const actualField = typeConfig.fields.find(f => f.key === actualKey)
+      if (!targetField || !actualField) continue
+      
+      const targetVal = targetData[targetKey]
+      const actualVal = metricsData[actualKey]
+      
+      if (!targetVal && !actualVal) continue
+      
+      const tNum = parseFloat(targetVal || '0')
+      const aNum = parseFloat(actualVal || '0')
+      const rate = (tNum > 0 && aNum > 0) ? (aNum / tNum * 100) : null
+      
+      let status: ComparisonRow['status'] = 'no_data'
+      if (rate !== null) {
+        if (rate >= 100) status = 'achieved'
+        else if (rate >= 80) status = 'close'
+        else status = 'below'
+      }
+      
+      rows.push({
+        key: actualKey,
+        label: actualField.label,
+        target: targetVal || '-',
+        actual: actualVal || '-',
+        rate,
+        status,
+        unit: actualField.unit || '',
+      })
+    }
+    
+    return rows
+  }, [typeConfig, targetData, metricsData])
+
+  // ==================== 复盘准备度 ====================
+
+  const readinessInfo = useMemo<ReadinessInfo>(() => {
+    let score = 0
+    const suggestions: string[] = []
+    const completed: string[] = []
+
+    if (universalData.activity_name?.trim()) { score += 20; completed.push('活动名称') } else { suggestions.push('告诉我这次复盘的活动名称') }
+    if (Object.values(metricsData).some(v => v?.trim())) { score += 25; completed.push('执行数据') } else { suggestions.push('填入实际执行数据是复盘的基础') }
+    if (Object.values(targetData).some(v => v?.trim())) { score += 15; completed.push('目标数据') } else { suggestions.push('有目标对比，复盘才更有价值') }
+
+    const hasProcess = Object.values(processObsStructured).some(p => p.note.trim())
+    if (hasProcess) { score += 10; completed.push('过程观察') } else { suggestions.push('补充过程观察，AI能帮你更好归因') }
+    if (satOverall !== null) { score += 8; completed.push('满意度评分') } else { suggestions.push('打个满意度分数吧') }
+    if (feedbackKeywords.length > 0 || positiveFb.trim()) { score += 8; completed.push('用户反馈') } else { suggestions.push('用户的声音很重要') }
+    if (followUpData.executed) { score += 7; completed.push('会后跟进') } else { suggestions.push('会后跟进了吗？这会影响复盘结论') }
+    if (highlights.trim()) { score += 4; completed.push('活动亮点') }
+    if (mainIssues.trim()) { score += 3; completed.push('主要问题') }
+
+    const level = score >= 80 ? 'excellent' : score >= 50 ? 'good' : score >= 30 ? 'basic' : 'empty'
+
+    return { score, level, suggestions, completed }
+  }, [universalData, metricsData, targetData, processObsStructured, satOverall, feedbackKeywords, positiveFb, followUpData, highlights, mainIssues])
+
+  // ==================== 指标诊断 ====================
+
+  const metricDiagnoses = useMemo<MetricDiagnosis[]>(() => {
+    if (!typeConfig || !typeConfig.formulas) return []
+    const diagnoses: MetricDiagnosis[] = []
+
+    for (const formula of typeConfig.formulas) {
+      const { value, error } = calcFormula(formula)
+      if (error) continue
+
+      let threshold = 0
+      let status: MetricDiagnosis['status'] = 'good'
+      let message = ''
+
+      if (formula.result_label.includes('到场率')) {
+        threshold = 70
+        if (value >= 85) { status = 'good'; message = '到场率优秀，邀约质量高' }
+        else if (value >= 70) { status = 'warning'; message = '到场率一般，可优化提醒机制' }
+        else { status = 'critical'; message = '到场率偏低，需排查邀约渠道和话术' }
+      } else if (formula.result_label.includes('留资率')) {
+        threshold = 40
+        if (value >= 60) { status = 'good'; message = '留资率良好，现场引导有效' }
+        else if (value >= 40) { status = 'warning'; message = '留资率一般，可优化留资诱饵' }
+        else { status = 'critical'; message = '留资率偏低，现场转化环节需加强' }
+      } else if (formula.result_label.includes('成交') || formula.result_label.includes('转化')) {
+        threshold = 15
+        if (value >= 30) { status = 'good'; message = '转化率优秀，销售承接到位' }
+        else if (value >= 15) { status = 'warning'; message = '转化率一般，可优化逼单策略' }
+        else { status = 'critical'; message = '转化率偏低，需优化销售话术和跟进节奏' }
+      } else if (formula.result_label.includes('ROI')) {
+        threshold = 100
+        if (value >= 200) { status = 'good'; message = 'ROI优秀，投入产出比良好' }
+        else if (value >= 100) { status = 'warning'; message = 'ROI收支平衡，可优化成本结构' }
+        else { status = 'critical'; message = 'ROI为负，需重新评估投入产出模型' }
+      }
+
+      if (message) {
+        diagnoses.push({ key: formula.result_label, label: formula.result_label, value, threshold, status, message })
+      }
+    }
+
+    return diagnoses
+  }, [typeConfig, calcFormula])
+
+  // ==================== 数据粘贴解析 ====================
+
+  const handlePasteParse = useCallback(() => {
+    if (!pasteContent.trim()) return
+
+    const lines = pasteContent.split(/[\n\r]+/).filter(l => l.trim())
+    const parsed: Record<string, string> = {}
+
+    for (const line of lines) {
+      const match = line.match(/^(.+?)[：:\s]+(.+)$/)
+      if (match) {
+        const key = match[1].trim()
+        const val = match[2].trim()
+
+        const fieldMap: Record<string, string> = {
+          '报名': 'signups', '到场': 'attendees', '留资': 'leads', '成交': 'conversions',
+          '预约': 'reservations', '观看': 'viewers', '互动': 'interactions',
+          '邀约': 'invitations', '意向': 'prospects', '签约': 'signed_deals',
+          '金额': 'revenue', '成本': 'total_cost', '参与': 'participants',
+        }
+
+        for (const [keyword, fieldKey] of Object.entries(fieldMap)) {
+          if (key.includes(keyword)) {
+            parsed[fieldKey] = val.replace(/[^\d.]/g, '')
+            break
+          }
+        }
+      }
+    }
+
+    if (Object.keys(parsed).length > 0) {
+      setMetricsData(prev => ({ ...prev, ...parsed }))
+      setPasteContent('')
+      setPasteModalOpen(false)
+    } else {
+      alert('未能识别到有效数据，请按"指标名称：数值"的格式粘贴')
+    }
+  }, [pasteContent])
+
+  // ==================== 归因操作 ====================
+
+  const addAttribution = (category: string, factor: string) => {
+    setAttributions(prev => [...prev, { category, factor, description: '' }])
+  }
+
+  const removeAttribution = (index: number) => {
+    setAttributions(prev => prev.filter((_, i) => i !== index))
+  }
+
+  const updateAttribution = (index: number, description: string) => {
+    setAttributions(prev => prev.map((a, i) => i === index ? { ...a, description } : a))
+  }
+
+
+  // 文件上传（增强流程）
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    
+    setFileUpload({ name: file.name, content: '', status: 'uploading', parsed_fields: [], field_mapping: {} })
+    
+    try {
+      setFileUpload(prev => prev ? { ...prev, status: 'parsing' } : null)
+      
+      const form = new FormData()
+      form.append('file', file)
+      const apiUrl = import.meta.env.VITE_API_BASE || '/api'
+      const res = await fetch(`${apiUrl}/review/upload-file`, { method: 'POST', body: form })
+      const data = await res.json()
+      
+      if (data.success) {
+        // 简单解析字段（基于关键词匹配）
+        const content = data.content
+        const parsedFields: string[] = []
+        const fieldMapping: Record<string, string> = {}
+        
+        // 尝试从内容中识别活动名称
+        const nameMatch = content.match(/活动名称[：:]\s*(.+)/)
+        if (nameMatch) {
+          parsedFields.push('activity_name')
+          fieldMapping['activity_name'] = nameMatch[1].trim().slice(0, 50)
+        }
+        
+        // 尝试识别目标
+        const objMatch = content.match(/目标[：:]\s*(.+)/)
+        if (objMatch) {
+          parsedFields.push('objective')
+          fieldMapping['objective'] = objMatch[1].trim().slice(0, 100)
+        }
+        
+        // 尝试识别预算
+        const budgetMatch = content.match(/预算[：:]?\s*(\d+)/)
+        if (budgetMatch) {
+          parsedFields.push('original_budget')
+          fieldMapping['original_budget'] = budgetMatch[1]
+        }
+        
+        setFileUpload({
+          name: data.file_name,
+          content: data.content,
+          status: 'parsed',
+          parsed_fields: parsedFields,
+          field_mapping: fieldMapping,
+        })
+        
+        // 自动填充识别出的字段
+        if (fieldMapping['activity_name']) updateU('activity_name', fieldMapping['activity_name'])
+        if (fieldMapping['objective']) updateU('objective', fieldMapping['objective'])
+        if (fieldMapping['original_budget']) updateU('original_budget', fieldMapping['original_budget'])
+      } else {
+        alert(data.error || '文件上传失败')
+        setFileUpload(null)
+      }
+    } catch (err: any) {
+      alert(`上传失败: ${err.message}`)
+      setFileUpload(null)
+    }
+    if (fileInputRef.current) fileInputRef.current.value = ''
+  }
+
+
+  // 提交生成
+  const handleGenerate = async () => {
+    if (!selectedTypeKey) { alert('请先选择活动类型'); return }
+    if (!universalData.activity_name?.trim()) { alert('请填写活动名称'); return }
+    if (sourceType === 'select' && !selectedPlanId) { alert('请选择要复盘的活动'); return }
+
+    setLoading(true)
+    setOutput('')
+
+    const validCm = customMetrics.filter((m: CustomMetricItem) => m.name.trim())
+
+    const payload: Record<string, any> = {
+      source_type: sourceType,
+      activity_type: selectedTypeKey,
+      activity_name: universalData.activity_name || '',
+      objective: universalData.objective || '',
+      objective_desc: universalData.objective || '',
+      activity_time: universalData.activity_time || '',
+      location: universalData.location || '',
+      original_budget: universalData.original_budget ? Number(universalData.original_budget) : undefined,
+      target_audience: universalData.target_audience || '',
+      target_data: targetData,
+      metrics_data: metricsData,
+      process_observation: processObsStructured,
+      process_observation_text: processObs,
+      followup_data: followUpData,
+      satisfaction_overall: satOverall,
+      satisfaction_content: satContent,
+      satisfaction_execution: satExecution,
+      feedback_keywords: feedbackKeywords,
+      positive_feedback: positiveFb,
+      negative_feedback: negativeFb,
+      activity_highlights: highlights,
+      main_issues: mainIssues,
+      improvement_actions: improveActions,
+      custom_metrics: validCm.map(m => ({
+        name: m.name, value: m.value, unit: m.unit,
+        note: m.note, include_in_analysis: m.include_in_analysis
+      })),
+      attributions: attributions,
+      output_type: outputType,
+      additional_notes: '',
+    }
+
+    if (sourceType === 'select') payload.plan_id = selectedPlanId
+    if (fileUpload) {
+      payload.file_content = fileUpload.content
+      payload.file_name = fileUpload.name
+    }
+
+    await fetchStream(
+      '/review/generate', payload,
+      (t) => setOutput(p => p + t),
+      () => setLoading(false),
+      (e) => { setOutput(p => p + '\n\n生成失败: ' + e); setLoading(false) }
+    )
+  }
+
+
+  // ==================== 渲染组件 ====================
+
+  const colors = typeConfig ? COLOR_MAP[typeConfig.color || 'emerald'] : COLOR_MAP.emerald
+  const isModuleCollapsed = (key: string) => collapsedModules.has(key)
+
+  // --- 指标漏斗 ---
+  const renderFunnel = () => {
+    if (!typeConfig) return null
+    const funnelType = typeConfig.activity_type === 'salon' ? 'salon' : typeConfig.activity_type === 'livestream' ? 'livestream' : typeConfig.activity_type === 'investment' ? 'investment' : 'general'
+    const templates = FUNNEL_TEMPLATES[funnelType] || FUNNEL_TEMPLATES.general
+    const template = templates[0]
+
+    return (
+      <div className="rounded-xl border border-indigo-200 bg-indigo-50/30 overflow-hidden">
+        <button
+          onClick={() => toggleModule('funnel')}
+          className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-indigo-50/50 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-indigo-100 flex items-center justify-center">
+              <BarChart3 size={16} className="text-indigo-600"/>
+            </div>
+            <div className="text-left">
+              <h3 className="text-sm font-bold text-indigo-800">
+                {mode === 'quick' ? '核心数据' : '指标漏斗'}
+                {mode === 'quick' && <span className="ml-2 px-1.5 py-0.5 bg-indigo-100 text-indigo-600 text-[10px] rounded-full font-medium">核心</span>}
+              </h3>
+              <p className="text-[11px] text-indigo-500">
+                {mode === 'quick' ? '填入实际数据，AI自动分析' : '按漏斗阶段填入实际数据'}
+              </p>
+            </div>
+          </div>
+          {isModuleCollapsed('funnel') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+        </button>
+
+        {!isModuleCollapsed('funnel') && (
+          <div className="px-5 pb-5 border-t border-indigo-100/80 pt-4">
+            <div className="flex items-center justify-between mb-3">
+              <p className="text-xs text-slate-500">
+                {mode === 'quick' ? '先填关键数据就能生成复盘' : '填入各阶段实际数据'}
+              </p>
+              <button
+                onClick={() => setPasteModalOpen(true)}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 text-slate-600 text-xs hover:bg-slate-200 transition-colors"
+              >
+                <ClipboardPaste size={12}/> 粘贴数据
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {template.steps.map((stepKey, idx) => {
+                const field = typeConfig.fields.find(f => f.key === stepKey)
+                if (!field) return null
+                const val = metricsData[stepKey] || ''
+                const numVal = parseFloat(val)
+                const prevVal = idx > 0 ? parseFloat(metricsData[template.steps[idx - 1]] || '0') : 0
+                const conversionRate = (prevVal > 0 && numVal > 0) ? (numVal / prevVal * 100) : null
+
+                return (
+                  <div key={stepKey} className="flex items-center gap-3">
+                    <div className="w-16 shrink-0">
+                      <span className="text-xs font-medium text-slate-600">{template.labels[idx]}</span>
+                    </div>
+                    <div className="flex-1 relative">
+                      <input
+                        type="number"
+                        value={val}
+                        onChange={e => updateM(stepKey, e.target.value)}
+                        placeholder={field.placeholder}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:ring-2 focus:ring-indigo-100 focus:border-indigo-400 outline-none pr-12"
+                      />
+                      {field.unit && (
+                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] text-slate-400">
+                          {field.unit}
+                        </span>
+                      )}
+                    </div>
+                    {idx > 0 && conversionRate !== null && (
+                      <div className={`w-16 text-center text-xs font-bold ${
+                        conversionRate >= 60 ? 'text-emerald-600' : conversionRate >= 40 ? 'text-amber-600' : 'text-rose-600'
+                      }`}>
+                        {conversionRate.toFixed(1)}%
+                      </div>
+                    )}
+                    {idx < template.steps.length - 1 && (
+                      <div className="w-4 h-4 flex items-center justify-center text-slate-300">
+                        <ArrowUp size={12} className="rotate-90"/>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+
+            {mode === 'quick' && (
+              <div className="mt-3 p-2.5 rounded-lg bg-amber-50 border border-amber-200">
+                <p className="text-[11px] text-amber-700 flex items-center gap-1.5">
+                  <Lightbulb size={12}/>
+                  快速模式：填完关键数据即可生成复盘初稿，其他内容可后续补充
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // --- AI 初步诊断 ---
+  const renderAIDiagnosis = () => {
+    if (metricDiagnoses.length === 0) return null
+
+    const criticalCount = metricDiagnoses.filter(d => d.status === 'critical').length
+    const warningCount = metricDiagnoses.filter(d => d.status === 'warning').length
+
+    return (
+      <div className="rounded-xl border border-violet-200 bg-violet-50/30 overflow-hidden">
+        <button
+          onClick={() => toggleModule('diagnosis')}
+          className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-violet-50/50 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-violet-100 flex items-center justify-center">
+              <Zap size={16} className="text-violet-600"/>
+            </div>
+            <div className="text-left">
+              <h3 className="text-sm font-bold text-violet-800">AI 初步诊断</h3>
+              <p className="text-[11px] text-violet-500">
+                {criticalCount > 0 ? `${criticalCount}项异常需关注` : warningCount > 0 ? `${warningCount}项需留意` : '各项指标正常'}
+              </p>
+            </div>
+          </div>
+          {isModuleCollapsed('diagnosis') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+        </button>
+
+        {!isModuleCollapsed('diagnosis') && (
+          <div className="px-5 pb-5 border-t border-violet-100/80 pt-4 space-y-2">
+            {metricDiagnoses.map(d => (
+              <div key={d.key} className={`flex items-start gap-3 p-3 rounded-lg ${
+                d.status === 'critical' ? 'bg-rose-50 border border-rose-100' :
+                d.status === 'warning' ? 'bg-amber-50 border border-amber-100' :
+                'bg-emerald-50 border border-emerald-100'
+              }`}>
+                {d.status === 'critical' ? <XCircle size={16} className="text-rose-500 mt-0.5 shrink-0"/> :
+                 d.status === 'warning' ? <AlertCircle size={16} className="text-amber-500 mt-0.5 shrink-0"/> :
+                 <CheckCircle size={16} className="text-emerald-500 mt-0.5 shrink-0"/>}
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-semibold text-slate-700">{d.label}</p>
+                  <p className={`text-[11px] mt-0.5 ${
+                    d.status === 'critical' ? 'text-rose-600' :
+                    d.status === 'warning' ? 'text-amber-600' : 'text-emerald-600'
+                  }`}>{d.message}</p>
+                </div>
+                <span className={`text-xs font-bold shrink-0 ${
+                  d.status === 'critical' ? 'text-rose-600' :
+                  d.status === 'warning' ? 'text-amber-600' : 'text-emerald-600'
+                }`}>{d.value.toFixed(1)}{d.label.includes('成本') || d.label.includes('客单') ? '元' : d.label.includes('ROI') ? '%' : '%'}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // --- 问题归因 ---
+  const renderAttribution = () => (
+    <div className="rounded-xl border border-orange-200 bg-orange-50/30 overflow-hidden">
+      <button
+        onClick={() => toggleModule('attribution')}
+        className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-orange-50/50 transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-lg bg-orange-100 flex items-center justify-center">
+            <AlertTriangle size={16} className="text-orange-600"/>
+          </div>
+          <div className="text-left">
+            <h3 className="text-sm font-bold text-orange-800">问题归因</h3>
+            <p className="text-[11px] text-orange-500">帮助AI更精准定位问题原因</p>
+          </div>
+        </div>
+        {isModuleCollapsed('attribution') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+      </button>
+
+      {!isModuleCollapsed('attribution') && (
+        <div className="px-5 pb-5 border-t border-orange-100/80 pt-4 space-y-3">
+          <p className="text-xs text-slate-500">选择你认为影响活动效果的因素：</p>
+          {ATTRIBUTION_CATEGORIES.map(cat => (
+            <div key={cat.key}>
+              <p className="text-[11px] font-semibold text-slate-600 mb-1.5">{cat.label}</p>
+              <div className="flex flex-wrap gap-1.5">
+                {cat.factors.map(factor => (
+                  <button
+                    key={factor}
+                    onClick={() => addAttribution(cat.key, factor)}
+                    className="px-2.5 py-1 rounded-full text-[11px] bg-white border border-slate-200 text-slate-600 hover:border-orange-300 hover:bg-orange-50 transition-colors"
+                  >
+                    + {factor}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+
+          {attributions.length > 0 && (
+            <div className="mt-3 space-y-2">
+              <p className="text-[11px] font-semibold text-slate-600">已选归因因素：</p>
+              {attributions.map((a, idx) => (
+                <div key={idx} className="flex items-center gap-2 p-2 rounded-lg bg-white border border-slate-200">
+                  <span className="text-xs font-medium text-slate-700 flex-1">{a.factor}</span>
+                  <input
+                    type="text"
+                    value={a.description}
+                    onChange={e => updateAttribution(idx, e.target.value)}
+                    placeholder="补充说明（可选）"
+                    className="flex-1 px-2 py-1 rounded border border-slate-200 text-xs outline-none"
+                  />
+                  <button onClick={() => removeAttribution(idx)} className="text-slate-400 hover:text-red-500">
+                    <X size={14}/>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+
+  // --- 下次优化计划 ---
+  const renderOptimizationPlan = () => (
+    <div className="rounded-xl border border-teal-200 bg-teal-50/30 overflow-hidden">
+      <button
+        onClick={() => toggleModule('plan')}
+        className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-teal-50/50 transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-lg bg-teal-100 flex items-center justify-center">
+            <Lightbulb size={16} className="text-teal-600"/>
+          </div>
+          <div className="text-left">
+            <h3 className="text-sm font-bold text-teal-800">下次优化计划</h3>
+            <p className="text-[11px] text-teal-500">沉淀可执行的改进方案</p>
+          </div>
+        </div>
+        {isModuleCollapsed('plan') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+      </button>
+
+      {!isModuleCollapsed('plan') && (
+        <div className="px-5 pb-5 border-t border-teal-100/80 pt-4 space-y-3">
+          <div>
+            <label className="text-[12px] font-medium text-slate-600 mb-1 block">活动亮点</label>
+            <textarea
+              value={highlights}
+              onChange={e => setHighlights(e.target.value)}
+              placeholder="本次活动的成功亮点..."
+              rows={2}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:ring-2 focus:ring-teal-100 focus:border-teal-400 outline-none resize-none"
+            />
+          </div>
+          <div>
+            <label className="text-[12px] font-medium text-slate-600 mb-1 block">主要问题</label>
+            <textarea
+              value={mainIssues}
+              onChange={e => setMainIssues(e.target.value)}
+              placeholder="需要改进的问题..."
+              rows={2}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:ring-2 focus:ring-teal-100 focus:border-teal-400 outline-none resize-none"
+            />
+          </div>
+          <div>
+            <label className="text-[12px] font-medium text-slate-600 mb-1 block">下一步改进动作</label>
+            <textarea
+              value={improveActions}
+              onChange={e => setImproveActions(e.target.value)}
+              placeholder="具体可执行的改进计划..."
+              rows={2}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:ring-2 focus:ring-teal-100 focus:border-teal-400 outline-none resize-none"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+
+  // --- 执行与体验 ---
+  const renderExecution = () => (
+    <div className="rounded-xl border border-amber-200 bg-amber-50/30 overflow-hidden">
+      <button
+        onClick={() => toggleModule('execution')}
+        className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-amber-50/50 transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-lg bg-amber-100 flex items-center justify-center">
+            <Eye size={16} className="text-amber-600"/>
+          </div>
+          <div className="text-left">
+            <h3 className="text-sm font-bold text-amber-800">执行与体验</h3>
+            <p className="text-[11px] text-amber-500">过程观察 | 用户反馈 | 满意度</p>
+          </div>
+        </div>
+        {isModuleCollapsed('execution') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+      </button>
+
+      {!isModuleCollapsed('execution') && (
+        <div className="px-5 pb-5 border-t border-amber-100/80 pt-4 space-y-4">
+          {/* 过程观察 */}
+          {typeConfig?.process_fields && typeConfig.process_fields.length > 0 && (
+            <div>
+              <h4 className="text-[12px] font-semibold text-slate-600 mb-3">过程观察</h4>
+              <div className="space-y-3">
+                {typeConfig.process_fields.map(pf => {
+                  const item = processObsStructured[pf.key] || { status: 'met' as const, note: '' }
+                  return (
+                    <div key={pf.key} className="rounded-lg border border-slate-200 bg-white p-3">
+                      <label className="text-[12px] font-medium text-slate-600 mb-2 block">{pf.label}</label>
+                      <div className="flex gap-2 mb-2">
+                        {[
+                          ['exceeded', '超预期', 'bg-emerald-500'],
+                          ['met', '符合预期', 'bg-blue-500'],
+                          ['slightly_below', '略低于预期', 'bg-amber-500'],
+                          ['below', '明显低于预期', 'bg-rose-500'],
+                        ].map(([status, label, colorClass]) => (
+                          <button
+                            key={status}
+                            onClick={() => setProcessObsStructured(prev => ({
+                              ...prev,
+                              [pf.key]: { ...item, status: status as ProcessObsItem['status'] }
+                            }))}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                              item.status === status
+                                ? `${colorClass} text-white shadow-md`
+                                : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <textarea
+                        value={item.note}
+                        onChange={e => setProcessObsStructured(prev => ({
+                          ...prev,
+                          [pf.key]: { ...item, note: e.target.value }
+                        }))}
+                        placeholder={pf.placeholder}
+                        rows={2}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/60 text-sm focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-100 outline-none resize-none"
+                      />
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 会后跟进 */}
+          <div className="rounded-lg border border-slate-200 bg-white p-4">
+            <h4 className="text-[12px] font-semibold text-slate-600 mb-3">会后跟进</h4>
+            <div className="space-y-3">
+              <div className="flex items-center gap-3">
+                <span className="text-[12px] text-slate-600">是否已执行？</span>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => setFollowUpData(prev => ({ ...prev, executed: true }))}
+                    className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                      followUpData.executed ? 'bg-teal-500 text-white shadow-md' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                    }`}
+                  >
+                    已执行
+                  </button>
+                  <button
+                    onClick={() => setFollowUpData(prev => ({ ...prev, executed: false }))}
+                    className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                      !followUpData.executed ? 'bg-slate-500 text-white shadow-md' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                    }`}
+                  >
+                    未执行
+                  </button>
+                </div>
+              </div>
+
+              {followUpData.executed && (
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-[11px] text-slate-500 mb-1 block">跟进完成率(%)</label>
+                    <input
+                      type="number"
+                      value={followUpData.completion_rate}
+                      onChange={e => setFollowUpData(prev => ({ ...prev, completion_rate: e.target.value }))}
+                      placeholder="85"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-teal-400 focus:ring-1 focus:ring-teal-100 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500 mb-1 block">跟进周期(天)</label>
+                    <input
+                      type="number"
+                      value={followUpData.cycle_days}
+                      onChange={e => setFollowUpData(prev => ({ ...prev, cycle_days: e.target.value }))}
+                      placeholder="7"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-teal-400 focus:ring-1 focus:ring-teal-100 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500 mb-1 block">当前转化状态</label>
+                    <input
+                      type="text"
+                      value={followUpData.conversion_status}
+                      onChange={e => setFollowUpData(prev => ({ ...prev, conversion_status: e.target.value }))}
+                      placeholder="已转化30%"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-teal-400 focus:ring-1 focus:ring-teal-100 outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 用户反馈 */}
+          <div>
+            <h4 className="text-[12px] font-semibold text-slate-600 mb-3">用户反馈与评价</h4>
+            <div className="grid grid-cols-3 gap-3 mb-4">
+              {[
+                ['总体满意度', satOverall, setSatOverall],
+                ['内容满意度', satContent, setSatContent],
+                ['执行满意度', satExecution, setSatExecution],
+              ].map(([label, val, setter]) => (
+                <div key={label as string} className="bg-white rounded-lg border border-slate-200 p-3 text-center">
+                  <p className="text-[11px] text-slate-500 mb-2">{label}</p>
+                  <div className="flex justify-center gap-1">
+                    {[1, 2, 3, 4, 5].map(star => (
+                      <button
+                        key={star}
+                        onClick={() => (setter as React.Dispatch<React.SetStateAction<number | null>>)(star)}
+                        className={`w-7 h-7 rounded-full flex items-center justify-center text-xs transition-all cursor-pointer ${
+                          (val as number) !== null && star <= (val as number)
+                            ? 'bg-amber-400 text-white shadow-md'
+                            : 'bg-slate-100 text-slate-300 hover:bg-slate-200'
+                        }`}
+                      >
+                        {star}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-[12px] font-medium text-slate-600 mb-1 block">正面反馈关键词</label>
+                <input
+                  type="text"
+                  value={positiveFb}
+                  onChange={e => setPositiveFb(e.target.value)}
+                  placeholder="用逗号分隔，如：专业、耐心、环境好"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:ring-2 focus:ring-amber-100 focus:border-amber-400 outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-[12px] font-medium text-slate-600 mb-1 block">负面反馈关键词</label>
+                <input
+                  type="text"
+                  value={negativeFb}
+                  onChange={e => setNegativeFb(e.target.value)}
+                  placeholder="用逗号分隔，如：等待久、流程乱"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:ring-2 focus:ring-amber-100 focus:border-amber-400 outline-none"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+
+  // --- 目标对比 ---
+  const renderComparison = () => {
+    if (!typeConfig) return null
+
+    const comparisonRows: Array<{
+      key: string
+      label: string
+      target: string
+      actual: string
+      rate: number | null
+      unit: string
+    }> = []
+
+    if (typeConfig.formulas) {
+      typeConfig.formulas.forEach(f => {
+        const { value, error } = calcFormula(f)
+        if (!error) {
+          comparisonRows.push({
+            key: f.result_label,
+            label: f.result_label,
+            target: '-',
+            actual: f.display_format.replace('{value}', Number(value).toFixed(1)),
+            rate: null,
+            unit: '',
+          })
+        }
+      })
+    }
+
+    if (comparisonRows.length === 0) return null
+
+    return (
+      <div className="rounded-xl border border-indigo-200 bg-indigo-50/30 overflow-hidden">
+        <button
+          onClick={() => toggleModule('comparison')}
+          className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-indigo-50/50 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-indigo-100 flex items-center justify-center">
+              <Target size={16} className="text-indigo-600"/>
+            </div>
+            <div className="text-left">
+              <h3 className="text-sm font-bold text-indigo-800">目标对比</h3>
+              <p className="text-[11px] text-indigo-500">目标值 vs 实际值</p>
+            </div>
+          </div>
+          {isModuleCollapsed('comparison') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+        </button>
+
+        {!isModuleCollapsed('comparison') && (
+          <div className="px-5 pb-5 border-t border-indigo-100/80 pt-4">
+            <div className="space-y-2">
+              <div className="grid grid-cols-4 gap-2 text-[11px] font-semibold text-slate-500 px-3 py-2 bg-slate-50 rounded-lg">
+                <div>指标名称</div>
+                <div className="text-center">目标值</div>
+                <div className="text-center">实际值</div>
+                <div className="text-center">状态</div>
+              </div>
+              {comparisonRows.map(row => (
+                <div key={row.key} className="grid grid-cols-4 gap-2 items-center px-3 py-2.5 bg-white rounded-lg border border-slate-100">
+                  <div className="text-sm font-medium text-slate-700">{row.label}</div>
+                  <div className="text-center text-sm text-slate-600">
+                    <input
+                      type="text"
+                      value={targetData[row.key] || ''}
+                      onChange={e => updateT(row.key, e.target.value)}
+                      placeholder="目标值"
+                      className="w-full px-2 py-1 rounded border border-slate-200 text-sm text-center focus:border-indigo-400 focus:ring-1 focus:ring-indigo-100 outline-none"
+                    />
+                  </div>
+                  <div className="text-center text-sm font-bold text-emerald-600">{row.actual}</div>
+                  <div className="text-center text-xs text-slate-500">
+                    {targetData[row.key] ? '已对比' : '待填写'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // --- 数据粘贴弹窗 ---
+  const renderPasteModal = () => {
+    if (!pasteModalOpen) return null
+    return (
+      <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4">
+        <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6">
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-sm font-bold text-slate-700 flex items-center gap-2">
+              <ClipboardPaste size={16} className="text-indigo-500"/> 粘贴数据
+            </h3>
+            <button onClick={() => setPasteModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <X size={18}/>
+            </button>
+          </div>
+          <p className="text-xs text-slate-500 mb-3">按"指标名称：数值"的格式粘贴，每行一个指标</p>
+          <textarea
+            value={pasteContent}
+            onChange={e => setPasteContent(e.target.value)}
+            placeholder={'例如：\n报名人数：120\n到场人数：95\n留资人数：60\n成交人数：15'}
+            rows={6}
+            className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:ring-2 focus:ring-indigo-100 focus:border-indigo-400 outline-none resize-none"
+          />
+          <div className="flex gap-2 mt-4">
+            <button
+              onClick={() => setPasteModalOpen(false)}
+              className="flex-1 px-4 py-2 rounded-lg border border-slate-200 text-sm text-slate-600 hover:bg-slate-50"
+            >
+              取消
+            </button>
+            <button
+              onClick={handlePasteParse}
+              className="flex-1 px-4 py-2 rounded-lg bg-indigo-500 text-white text-sm font-medium hover:bg-indigo-600"
+            >
+              解析并填充
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // --- 活动类型选择 ---
+  const renderTypeSelector = () => (
+    <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6">
+      <div className="flex items-center gap-2 text-sm font-semibold text-slate-700 mb-4">
+        <Search size={15} className="text-violet-500" /> 第一步：选择活动类型 *
+      </div>
+      {schemaLoading ? (
+        <div className="flex items-center justify-center py-6 text-slate-400">
+          <Loader2 size={20} className="animate-spin mr-2" /> 加载配置...
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {(schema?.activity_types || []).map(tc => {
+            const IconComp = ICON_MAP[tc.icon] || Sparkles
+            const c = COLOR_MAP[tc.color] || COLOR_MAP.emerald
+            const isActive = selectedTypeKey === tc.activity_type
+            return (
+              <button
+                key={tc.activity_type}
+                onClick={() => setSelectedTypeKey(tc.activity_type)}
+                className={`flex flex-col items-center gap-2 px-3 py-4 rounded-xl border-2 transition-all cursor-pointer ${
+                  isActive
+                    ? `${c.border} ${c.bg} ${c.text} shadow-md ${c.shadow}`
+                    : 'border-slate-200 bg-slate-50 text-slate-500 hover:border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                <IconComp size={22} className={isActive ? '' : 'opacity-40'} />
+                <span className="text-xs font-bold">{tc.type_name}</span>
+                <span className="text-[10px] opacity-60 leading-tight">
+                  {tc.type_description.slice(0, 18)}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+
+  // --- 来源选择 ---
+  const renderSourceSelector = () => {
+    if (!typeConfig) return null
+    return (
+      <div className={`rounded-2xl border shadow-sm p-6 ${colors.bg}`}>
+        <div className="flex items-center gap-2 text-sm font-semibold text-slate-700 mb-4">
+          <PencilLine size={15} className={colors.text} /> 第二步：活动信息来源
+        </div>
+
+        {/* 来源三选一 */}
+        <div className="grid grid-cols-3 gap-3 mb-4">
+          {([
+            ['select', '选择已有活动', Search],
+            ['manual', '手动填写信息', PencilLine],
+            ['upload', '上传文件', Upload],
+          ] as [SourceType, string, React.ElementType][]).map(([st, label, IconComp]) => (
+            <button
+              key={st}
+              onClick={() => setSourceType(st)}
+              className={`flex flex-col items-center gap-1 px-3 py-3 rounded-xl border-2 transition-all cursor-pointer ${
+                sourceType === st
+                  ? `border-violet-400 ${colors.bg} ${colors.text} shadow-sm`
+                  : 'border-white bg-white/70 text-slate-400 hover:bg-white hover:text-slate-600'
+              }`}
+            >
+              <IconComp size={18} />
+              <span className="text-[11px] font-medium">{label}</span>
+            </button>
+          ))}
+        </div>
+
+        {/* 选择已有 */}
+        {sourceType === 'select' && (
+          <div>
+            <select
+              value={selectedPlanId}
+              onChange={e => setSelectedPlanId(e.target.value)}
+              className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white text-sm focus:ring-2 outline-none appearance-none cursor-pointer"
+            >
+              <option value="">-- 请选择已生成的活动方案 --</option>
+              {plans.length === 0 && <option disabled>暂无历史方案</option>}
+              {plans.map(p => (
+                <option key={p.plan_id} value={p.plan_id}>
+                  [{p.activity_type}] {p.activity_name}
+                </option>
+              ))}
+            </select>
+            {selectedPlanDetail && (
+              <div className="mt-3 p-3 rounded-xl border border-indigo-100 bg-gradient-to-r from-indigo-50 to-purple-50">
+                <div className="grid grid-cols-4 gap-2 text-center text-xs">
+                  <div>
+                    <p className="text-slate-400">类型</p>
+                    <p className="font-bold text-indigo-600">{selectedPlanDetail.activity_type}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-400">预算</p>
+                    <p className="font-bold text-purple-600">¥{Number(selectedPlanDetail.budget || 0).toLocaleString()}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-400">时间</p>
+                    <p className="font-bold text-teal-600">{selectedPlanDetail.activity_time || '-'}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-400">状态</p>
+                    <p className="font-bold text-emerald-600">已加载</p>
+                  </div>
+                </div>
+                {selectedPlanDetail.has_target_data && (
+                  <p className="text-[10px] text-indigo-500 mt-1.5">
+                    * 已自动带出策划阶段的目标指标，可在下方目标数据模块查看和修正
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 手动填写 */}
+        {sourceType === 'manual' && (
+          <div className="grid grid-cols-2 gap-3">
+            {['activity_name', 'objective', 'activity_time', 'location', 'original_budget'].map(key => {
+              const field = schema?.universal_fields.find(f => f.key === key)
+              if (!field) return null
+              const colSpan = (key === 'original_budget' || key === 'objective') ? 1 : 2
+              return (
+                <label key={key} className={`block col-span-${colSpan}`}>
+                  <span className="text-[11px] text-slate-500">
+                    {field.label}{field.required ? ' *' : ''}
+                  </span>
+                  <input
+                    type={field.field_type === 'number' ? 'number' : 'text'}
+                    value={universalData[key] || ''}
+                    onChange={e => updateU(key, e.target.value)}
+                    placeholder={field.placeholder}
+                    className="w-full mt-1 px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:ring-2 outline-none"
+                  />
+                </label>
+              )
+            })}
+          </div>
+        )}
+
+        {/* 上传文件（增强流程） */}
+        {sourceType === 'upload' && (
+          <div className="space-y-3">
+            {!fileUpload ? (
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                className="border-2 border-dashed border-slate-300 rounded-xl p-6 text-center cursor-pointer hover:border-orange-400 hover:bg-orange-50/30 transition-all"
+              >
+                <Upload size={32} className="mx-auto text-slate-300" />
+                <p className="mt-2 text-sm text-slate-500">点击上传活动方案或执行总结文件</p>
+                <p className="text-[11px] text-slate-400 mt-0.5">支持 .docx / .txt / .md</p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {/* 上传状态 */}
+                <div className={`relative bg-white rounded-xl border p-4 ${
+                  fileUpload.status === 'parsed' ? 'border-emerald-200' :
+                  fileUpload.status === 'error' ? 'border-rose-200' : 'border-orange-200'
+                }`}>
+                  <button
+                    onClick={() => setFileUpload(null)}
+                    className="absolute top-2 right-2 w-6 h-6 rounded-full bg-slate-100 flex items-center justify-center text-xs cursor-pointer hover:bg-red-50 hover:text-red-500"
+                  >
+                    x
+                  </button>
+                  <div className="flex items-start gap-3 pr-6">
+                    <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                      fileUpload.status === 'parsed' ? 'bg-emerald-100' :
+                      fileUpload.status === 'error' ? 'bg-rose-100' : 'bg-orange-100'
+                    }`}>
+                      <FileUp size={18} className={
+                        fileUpload.status === 'parsed' ? 'text-emerald-500' :
+                        fileUpload.status === 'error' ? 'text-rose-500' : 'text-orange-500'
+                      }/>
+                    </div>
+                    <div className="flex-1">
+                      <p className="text-sm font-semibold truncate">{fileUpload.name}</p>
+                      <div className="flex items-center gap-2 mt-1">
+                        {fileUpload.status === 'uploading' && (
+                          <span className="text-[11px] text-orange-500 flex items-center gap-1">
+                            <Loader2 size={12} className="animate-spin"/> 上传中...
+                          </span>
+                        )}
+                        {fileUpload.status === 'parsing' && (
+                          <span className="text-[11px] text-blue-500 flex items-center gap-1">
+                            <Loader2 size={12} className="animate-spin"/> 解析中...
+                          </span>
+                        )}
+                        {fileUpload.status === 'parsed' && (
+                          <span className="text-[11px] text-emerald-500 flex items-center gap-1">
+                            <CheckCircle2 size={12}/> 解析完成
+                          </span>
+                        )}
+                      </div>
+                      {/* 解析出的字段 */}
+                      {fileUpload.status === 'parsed' && fileUpload.parsed_fields.length > 0 && (
+                        <div className="mt-2">
+                          <p className="text-[10px] text-slate-500 mb-1">识别出的字段：</p>
+                          <div className="flex flex-wrap gap-1">
+                            {fileUpload.parsed_fields.map(fk => (
+                              <span key={fk} className="px-2 py-0.5 bg-blue-50 text-blue-600 text-[10px] rounded-full flex items-center gap-1">
+                                <CheckCircle2 size={10}/> {fk === 'activity_name' ? '活动名称' : fk === 'objective' ? '活动目标' : fk === 'original_budget' ? '预算' : fk}
+                                <span className="text-[9px] opacity-60">(来自文件)</span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                {/* 允许手动修正 */}
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={universalData.activity_name || ''}
+                    onChange={e => updateU('activity_name', e.target.value)}
+                    placeholder="活动名称（可修正）"
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={universalData.objective || ''}
+                    onChange={e => updateU('objective', e.target.value)}
+                    placeholder="活动目标（可修正）"
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm outline-none"
+                  />
+                  <input
+                    type="number"
+                    value={universalData.original_budget || ''}
+                    onChange={e => updateU('original_budget', e.target.value)}
+                    placeholder="预算（可修正）"
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm outline-none"
+                  />
+                </div>
+              </div>
+            )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".docx,.txt,.md"
+              onChange={handleFileUpload}
+              className="hidden"
+            />
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // --- 字段列表渲染 ---
+  const renderFieldList = (fields: FieldDef[], updater: (k: string, v: string) => void, data: Record<string, string>) => (
+    <div className="space-y-3">
+      {fields.map(field => (
+        <div key={field.key} className="flex items-center gap-3">
+          <label className="w-36 shrink-0 text-[12px] text-slate-600 font-medium">
+            {field.label}{field.required ? ' *' : ''}
+          </label>
+          <div className="flex-1 relative">
+            {field.field_type === 'textarea' ? (
+              <textarea
+                value={data[field.key] || ''}
+                onChange={e => updater(field.key, e.target.value)}
+                placeholder={field.placeholder}
+                rows={2}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 text-sm focus:ring-2 outline-none resize-none"
+              />
+            ) : (
+              <input
+                type={field.field_type || 'number'}
+                value={data[field.key] || ''}
+                onChange={e => updater(field.key, e.target.value)}
+                placeholder={field.placeholder}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 text-sm focus:ring-2 outline-none pr-10"
+              />
+            )}
+            {field.unit && (
+              <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] text-slate-400">
+                {field.unit}
+              </span>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+
+
+  // ==================== 主渲染 ====================
+  return (
+    <div className="space-y-6 max-w-3xl mx-auto pb-24">
+      <div className="text-center pt-2 pb-2">
+        <h1 className="text-3xl font-bold bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 bg-clip-text text-transparent">
+          AI 复盘工作台
+        </h1>
+            className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-indigo-50/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-lg bg-indigo-100 flex items-center justify-center">
+                <Target size={16} className="text-indigo-600"/>
+              </div>
+              <div className="text-left">
+                <h3 className="text-sm font-bold text-indigo-800">核心数据对比</h3>
+                <p className="text-[11px] text-indigo-500">目标值 vs 实际值 | 完成率自动计算</p>
+              </div>
+            </div>
+            {isModuleCollapsed('comparison') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+          </button>
+
+          {!isModuleCollapsed('comparison') && (
+            <div className="px-5 pb-5 border-t border-indigo-100/80 pt-4">
+              {comparisonRows.length > 0 ? (
+                <div className="space-y-2">
+                  {/* 表头 */}
+                  <div className="grid grid-cols-5 gap-2 text-[11px] font-semibold text-slate-500 px-3 py-2 bg-slate-50 rounded-lg">
+                    <div>指标名称</div>
+                    <div className="text-center">目标值</div>
+                    <div className="text-center">实际值</div>
+                    <div className="text-center">完成率</div>
+                    <div className="text-center">状态</div>
+                  </div>
+                  {/* 数据行 */}
+                  {comparisonRows.map(row => {
+                    const rateStatus = getRateStatus(row.rate, row.label)
+                    const StatusIcon = rateStatus.icon
+                    return (
+                      <div key={row.key} className="grid grid-cols-5 gap-2 items-center px-3 py-2.5 bg-white rounded-lg border border-slate-100">
+                        <div className="text-sm font-medium text-slate-700">{row.label}</div>
+                        <div className="text-center text-sm text-slate-600">
+                          {row.target !== '-' ? `${row.target}${row.unit}` : <span className="text-slate-300">-</span>}
+                        </div>
+                        <div className="text-center">
+                          <input
+                            type="number"
+                            value={metricsData[row.key] || ''}
+                            onChange={e => updateM(row.key, e.target.value)}
+                            placeholder="实际值"
+                            className="w-full px-2 py-1 rounded border border-slate-200 text-sm text-center focus:border-indigo-400 focus:ring-1 focus:ring-indigo-100 outline-none"
+                          />
+                        </div>
+                        <div className={`text-center text-sm font-bold ${rateStatus.color}`}>
+                          {row.rate !== null ? `${row.rate.toFixed(1)}%` : <span className="text-slate-300">-</span>}
+                        </div>
+                        <div className="flex items-center justify-center gap-1">
+                          <StatusIcon size={14} className={rateStatus.color}/>
+                          <span className={`text-[11px] font-medium ${rateStatus.color}`}>{rateStatus.text}</span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="text-center py-8 text-slate-400 text-sm">
+                  <p>暂无对比数据</p>
+                  <p className="text-[11px] mt-1">请填写目标数据和实际执行数据以生成对比分析</p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 模块2：业务结果复盘 */}
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/30 overflow-hidden">
+          <button
+            onClick={() => toggleModule('business')}
+            className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-emerald-50/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
+                <BarChart3 size={16} className="text-emerald-600"/>
+              </div>
+              <div className="text-left">
+                <h3 className="text-sm font-bold text-emerald-800">业务结果复盘</h3>
+                <p className="text-[11px] text-emerald-500">自动计算指标 | ROI分析 | 成本分析</p>
+              </div>
+            </div>
+            {isModuleCollapsed('business') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+          </button>
+
+          {!isModuleCollapsed('business') && (
+            <div className="px-5 pb-5 border-t border-emerald-100/80 pt-4 space-y-4">
+              {/* 自动计算指标（带解释） */}
+              {typeConfig.formulas && typeConfig.formulas.length > 0 && (
+                <div>
+                  <p className="text-[12px] font-semibold text-slate-600 mb-3 flex items-center gap-1">
+                    <Activity size={14}/> 自动计算指标
+                  </p>
+                  <div className="grid grid-cols-2 gap-3">
+                    {typeConfig.formulas.map((f, idx) => {
+                      const r = calcFormula(f)
+                      const displayVal = r.error
+                        ? '-- 无法计算'
+                        : (() => { try { return f.display_format.replace('{value}', Number(r.value).toFixed(1)) } catch { return '--' } })()
+                      const explanation = getFormulaExplanation(f, r.value, r.error)
+                      return (
+                        <div key={idx} className={`px-4 py-3 rounded-xl border ${
+                          r.error ? 'border-slate-200 bg-slate-50' : 'border-emerald-200 bg-white'
+                        }`}>
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-[11px] text-slate-500">{f.result_label}</span>
+                            <span className={`text-lg font-bold ${r.error ? 'text-slate-400' : 'text-emerald-700'}`}>
+                              {displayVal}
+                            </span>
+                          </div>
+                          {explanation.text && (
+                            <p className={`text-[10px] ${explanation.color} flex items-center gap-1`}>
+                              {r.value >= 80 && !r.error ? <TrendingUp size={10}/> : r.value >= 50 && !r.error ? <Minus size={10}/> : <TrendingDown size={10}/>}
+                              {explanation.text}
+                            </p>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 自定义指标 */}
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-[12px] font-semibold text-slate-600 flex items-center gap-1">
+                    <Plus size={14} className="text-cyan-600"/> 自定义指标
+                  </h4>
+                  <button
+                    onClick={addCustomMetric}
+                    className="px-3 py-1.5 rounded-lg border border-dashed border-cyan-300 text-cyan-600 text-xs font-medium hover:bg-cyan-50 cursor-pointer transition-all flex items-center gap-1"
+                  >
+                    <Plus size={12}/> 添加指标
+                  </button>
+                </div>
+
+                {customMetrics.length > 0 && (
+                  <div className="space-y-2">
+                    {customMetrics.map(cm => (
+                      <div key={cm.id} className="relative rounded-lg border border-cyan-100 bg-cyan-50/20 p-3">
+                        <button
+                          onClick={() => removeCustomMetric(cm.id)}
+                          className="absolute top-1 right-1 text-slate-300 hover:text-red-500 cursor-pointer"
+                        >
+                          <Trash2 size={12}/>
+                        </button>
+                        <div className="grid grid-cols-4 gap-2 pr-4">
+                          <div>
+                            <label className="text-[10px] text-slate-400 mb-0.5 block">名称*</label>
+                            <input
+                              type="text"
+                              value={cm.name}
+                              onChange={e => updateCustomMetric(cm.id, 'name', e.target.value)}
+                              placeholder="如：转化率"
+                              className="w-full px-2 py-1.5 rounded border border-slate-200 text-sm"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-slate-400 mb-0.5 block">数值</label>
+                            <input
+                              type="text"
+                              value={cm.value}
+                              onChange={e => updateCustomMetric(cm.id, 'value', e.target.value)}
+                              placeholder="85%"
+                              className="w-full px-2 py-1.5 rounded border border-slate-200 text-sm"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-slate-400 mb-0.5 block">单位</label>
+                            <input
+                              type="text"
+                              value={cm.unit}
+                              onChange={e => updateCustomMetric(cm.id, 'unit', e.target.value)}
+                              placeholder="%"
+                              className="w-full px-2 py-1.5 rounded border border-slate-200 text-sm"
+                            />
+                          </div>
+                          <div className="flex items-end">
+                            <label className="flex items-center gap-1 text-[10px] text-slate-500 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={cm.include_in_analysis}
+                                onChange={e => updateCustomMetric(cm.id, 'include_in_analysis', e.target.checked)}
+                                className="rounded"
+                              />
+                              参与分析
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 模块3：执行与体验复盘 */}
+        <div className="rounded-xl border border-amber-200 bg-amber-50/30 overflow-hidden">
+          <button
+            onClick={() => toggleModule('execution')}
+            className="w-full flex items-center justify-between px-5 py-3.5 hover:bg-amber-50/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-lg bg-amber-100 flex items-center justify-center">
+                <Eye size={16} className="text-amber-600"/>
+              </div>
+              <div className="text-left">
+                <h3 className="text-sm font-bold text-amber-800">执行与体验复盘</h3>
+                <p className="text-[11px] text-amber-500">过程观察 | 会后跟进 | 用户反馈</p>
+              </div>
+            </div>
+            {isModuleCollapsed('execution') ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
+          </button>
+
+          {!isModuleCollapsed('execution') && (
+            <div className="px-5 pb-5 border-t border-amber-100/80 pt-4 space-y-5">
+              {/* 过程观察（结构化） */}
+              {typeConfig.process_fields && typeConfig.process_fields.length > 0 && (
+                <div>
+                  <h4 className="text-[12px] font-semibold text-slate-600 mb-3 flex items-center gap-1">
+                    <Eye size={14} className="text-amber-600"/> 过程观察
+                  </h4>
+                  <div className="space-y-3">
+                    {typeConfig.process_fields.map(pf => {
+                      const item = processObsStructured[pf.key] || { status: 'met' as const, note: '' }
+                      return (
+                        <div key={pf.key} className="rounded-lg border border-slate-200 bg-white p-3">
+                          <label className="text-[12px] font-medium text-slate-600 mb-2 block">
+                            {pf.label}
+                          </label>
+                          {/* 状态选择 */}
+                          <div className="flex gap-2 mb-2">
+                            {[
+                              ['exceeded', '超预期', 'bg-emerald-500'],
+                              ['met', '符合预期', 'bg-blue-500'],
+                              ['slightly_below', '略低于预期', 'bg-amber-500'],
+                              ['below', '明显低于预期', 'bg-rose-500'],
+                            ].map(([status, label, colorClass]) => (
+                              <button
+                                key={status}
+                                onClick={() => setProcessObsStructured(prev => ({
+                                  ...prev,
+                                  [pf.key]: { ...item, status: status as ProcessObsItem['status'] }
+                                }))}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                                  item.status === status
+                                    ? `${colorClass} text-white shadow-md`
+                                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          {/* 补充说明 */}
+                          <textarea
+                            value={item.note}
+                            onChange={e => setProcessObsStructured(prev => ({
+                              ...prev,
+                              [pf.key]: { ...item, note: e.target.value }
+                            }))}
+                            placeholder={pf.placeholder}
+                            rows={2}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/60 text-sm focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-100 outline-none resize-none"
+                          />
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 会后跟进（新增） */}
+              <div className="rounded-lg border border-slate-200 bg-white p-4">
+                <h4 className="text-[12px] font-semibold text-slate-600 mb-3 flex items-center gap-1">
+                  <CheckCircle2 size={14} className="text-teal-600"/> 会后跟进
+                </h4>
+                <div className="space-y-3">
+                  {/* 是否已执行 */}
+                  <div className="flex items-center gap-3">
+                    <span className="text-[12px] text-slate-600">会后跟进是否已执行？</span>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => setFollowUpData(prev => ({ ...prev, executed: true }))}
+                        className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                          followUpData.executed ? 'bg-teal-500 text-white shadow-md' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                        }`}
+                      >
+                        已执行
+                      </button>
+                      <button
+                        onClick={() => setFollowUpData(prev => ({ ...prev, executed: false }))}
+                        className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                          !followUpData.executed ? 'bg-slate-500 text-white shadow-md' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                        }`}
+                      >
+                        未执行
+                      </button>
+                    </div>
+                  </div>
+
+                  {followUpData.executed && (
+                    <div className="grid grid-cols-3 gap-3">
+                      <div>
+                        <label className="text-[11px] text-slate-500 mb-1 block">跟进完成率(%)</label>
+                        <input
+                          type="number"
+                          value={followUpData.completion_rate}
+                          onChange={e => setFollowUpData(prev => ({ ...prev, completion_rate: e.target.value }))}
+                          placeholder="85"
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-teal-400 focus:ring-1 focus:ring-teal-100 outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-slate-500 mb-1 block">跟进周期(天)</label>
+                        <input
+                          type="number"
+                          value={followUpData.cycle_days}
+                          onChange={e => setFollowUpData(prev => ({ ...prev, cycle_days: e.target.value }))}
+                          placeholder="7"
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-teal-400 focus:ring-1 focus:ring-teal-100 outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-slate-500 mb-1 block">当前转化状态</label>
+                        <input
+                          type="text"
+                          value={followUpData.conversion_status}
+                          onChange={e => setFollowUpData(prev => ({ ...prev, conversion_status: e.target.value }))}
+                          placeholder="已转化30%"
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-teal-400 focus:ring-1 focus:ring-teal-100 outline-none"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* 用户反馈 */}
+              <div>
+                <h4 className="text-[12px] font-semibold text-slate-600 mb-3 flex items-center gap-1">
+                  <Smile size={14} className="text-pink-500"/> 用户反馈与评价
+                </h4>
+
+                {/* 三维满意度 */}
+                <div className="grid grid-cols-3 gap-3 mb-4">
+                  {(() => {
+                    type SatItem = [string, number | null, React.Dispatch<React.SetStateAction<number | null>>]
+                    const satItems: SatItem[] = [
+                      ['总体满意度', satOverall, setSatOverall],
+                      ['内容满意度', satContent, setSatContent],
+                      ['执行满意度', satExecution, setSatExecution],
+                    ]
+                    return satItems.map(([label, val, setter]) => (
+                      <div key={label} className="rounded-xl border border-pink-100 bg-pink-50/20 p-3">
+                        <span className="text-[11px] text-pink-600 font-medium mb-2 block">
+                          {label}(0-10)
+                        </span>
+                        <input
+                          type="range"
+                          min="0"
+                          max="10"
+                          value={val ?? 5}
+                          onChange={e => setter(Number(e.target.value))}
+                          className="w-full accent-pink-500"
+                        />
+                        <div className="text-center text-sm font-bold text-pink-600 mt-1">
+                          {val ?? '--'}/10
+                        </div>
+                      </div>
+                    ))
+                  })()}
+                </div>
+
+                {/* 反馈标签 */}
+                <div className="mb-4">
+                  <span className="text-[12px] font-semibold text-slate-600 mb-1.5 block">
+                    用户反馈标签（多选）
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {(schema?.feedback_options || []).map(kw => {
+                      const sel = feedbackKeywords.includes(kw)
+                      return (
+                        <button
+                          key={kw}
+                          onClick={() => toggleKeyword(kw)}
+                          className={`px-3 py-1.5 rounded-full text-xs font-medium transition-all cursor-pointer ${
+                            sel
+                              ? 'bg-pink-500 text-white shadow-md shadow-pink-200'
+                              : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                          }`}
+                        >
+                          {kw}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {/* 正向/负向摘要 + 亮点/问题/改进 */}
+                  <div className="grid grid-cols-2 gap-3">
+                    {(() => {
+                      type FeedbackItem = [string, string, React.Dispatch<React.SetStateAction<string>>, string]
+                      const feedbackItems: FeedbackItem[] = [
+                        ['正向反馈摘要', positiveFb, setPositiveFb, '用户觉得做得好的方面'],
+                        ['负向反馈摘要', negativeFb, setNegativeFb, '用户抱怨或不满意的点'],
+                        ['活动亮点', highlights, setHighlights, '本次活动的成功亮点'],
+                        ['主要问题', mainIssues, setMainIssues, '需要改进的问题'],
+                        ['下一步改进动作', improveActions, setImproveActions, '具体可执行的改进计划'],
+                      ]
+                      return feedbackItems.map(([label, val, setter, ph]) => (
+                        <div key={label}>
+                          <label className="text-[11px] font-medium text-slate-500 mb-1 block">
+                            {label}
+                          </label>
+                          <textarea
+                            value={val || ''}
+                            onChange={e => setter(e.target.value)}
+                            placeholder={ph}
+                            rows={2}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 text-sm focus:ring-2 outline-none resize-none"
+                          />
+                        </div>
+                      ))
+                    })()}
+                  </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 补充备注 */}
+        <div>
+          <h3 className="text-sm font-semibold text-slate-600 mb-1.5">
+            <FileText size={14} className="inline mr-1"/>补充备注
+          </h3>
+          <textarea
+            value={''}
+            placeholder="其他需要说明的情况..."
+            rows={2}
+            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50/50 text-sm focus:ring-2 outline-none resize-none"
+          />
+        </div>
+
+        {/* 数据完整度提示（分模块） */}
+        <div className={`rounded-xl border p-5 ${
+          completenessInfo.overall >= 70
+            ? 'border-emerald-200 bg-emerald-50/40'
+            : completenessInfo.overall >= 40
+              ? 'border-amber-200 bg-amber-50/40'
+              : 'border-rose-200 bg-rose-50/40'
+        }`}>
+          <div className="flex items-center gap-4 mb-4">
+            <div className={`w-14 h-14 rounded-full flex items-center justify-center text-lg font-bold ${
+              completenessInfo.overall >= 70
+                ? 'bg-emerald-100 text-emerald-600'
+                : completenessInfo.overall >= 40
+                  ? 'bg-amber-100 text-amber-600'
+                  : 'bg-rose-100 text-rose-600'
+            }`}>
+              {completenessInfo.overall}%
+            </div>
+            <div className="flex-1">
+              <p className="text-[14px] font-bold text-slate-700">综合完整度</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                {completenessInfo.overall >= 70 ? '✅ 数据完整，可生成高质量复盘报告' :
+                 completenessInfo.overall >= 40 ? '⚠️ 基础数据已填写，建议补充以下模块提升分析质量' :
+                 '❌ 数据不完整，建议补充关键信息'}
+              </p>
+            </div>
+          </div>
+
+          {/* 分模块完整度 */}
+          <div className="grid grid-cols-3 gap-3 mb-3">
+            <div className="bg-white/70 rounded-lg p-3">
+              <p className="text-[11px] font-semibold text-slate-600 mb-1">基础信息</p>
+              <div className="flex items-center gap-2">
+                <div className="flex-1 h-2 bg-slate-200 rounded-full overflow-hidden">
+                  <div className="h-full bg-indigo-500 rounded-full" style={{width: `${completenessInfo.basic.pct}%`}}/>
+                </div>
+                <span className="text-xs font-bold text-indigo-600">{completenessInfo.basic.pct}%</span>
+              </div>
+              {completenessInfo.basic.missing.length > 0 && (
+                <p className="text-[10px] text-rose-500 mt-1">缺少：{completenessInfo.basic.missing.join('、')}</p>
+              )}
+            </div>
+            <div className="bg-white/70 rounded-lg p-3">
+              <p className="text-[11px] font-semibold text-slate-600 mb-1">核心数据</p>
+              <div className="flex items-center gap-2">
+                <div className="flex-1 h-2 bg-slate-200 rounded-full overflow-hidden">
+                  <div className="h-full bg-emerald-500 rounded-full" style={{width: `${completenessInfo.core.pct}%`}}/>
+                </div>
+                <span className="text-xs font-bold text-emerald-600">{completenessInfo.core.pct}%</span>
+              </div>
+              {completenessInfo.core.missing.length > 0 && (
+                <p className="text-[10px] text-rose-500 mt-1">缺少：{completenessInfo.core.missing.slice(0, 3).join('、')}{completenessInfo.core.missing.length > 3 ? '...' : ''}</p>
+              )}
+            </div>
+            <div className="bg-white/70 rounded-lg p-3">
+              <p className="text-[11px] font-semibold text-slate-600 mb-1">分析辅助</p>
+              <div className="flex items-center gap-2">
+                <div className="flex-1 h-2 bg-slate-200 rounded-full overflow-hidden">
+                  <div className="h-full bg-amber-500 rounded-full" style={{width: `${completenessInfo.auxiliary.pct}%`}}/>
+                </div>
+                <span className="text-xs font-bold text-amber-600">{completenessInfo.auxiliary.pct}%</span>
+              </div>
+              {completenessInfo.auxiliary.missing.length > 0 && (
+                <p className="text-[10px] text-amber-600 mt-1">建议补充：{completenessInfo.auxiliary.missing.join('、')}</p>
+              )}
+            </div>
+          </div>
+
+          <p className="text-[10px] text-slate-400 flex items-center gap-1">
+            <AlertCircle size={11}/> 完整度越高，AI生成的复盘报告越精准、越有参考价值
+          </p>
+        </div>
+
+        {/* 生成按钮 */}
+        <button
+          onClick={handleGenerate}
+          disabled={loading}
+          className={`w-full py-4 rounded-2xl font-bold text-base shadow-lg transition-all duration-300 cursor-pointer ${
+            loading
+              ? 'bg-slate-300 text-white cursor-wait'
+              : 'bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500 text-white hover:shadow-xl active:scale-[0.98]'
+          }`}
+        >
+          {loading ? (
+            <span className="flex items-center justify-center gap-2">
+              <Loader2 size={20} className="animate-spin"/> AI 分析中...
+            </span>
+          ) : (
+            <span className="flex items-center justify-center gap-2">
+              <ClipboardList size={18}/> 一键生成复盘报告
+            </span>
+          )}
+        </button>
+      </div>
+    )
+  }
+
+
+  // ==================== 主渲染 ====================
+        <h1 className="text-3xl font-bold bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 bg-clip-text text-transparent">
+          AI 复盘工作台
+        </h1>
+        <p className="text-slate-500 mt-1 text-sm">
+          填关键数据 {'->'} AI自动诊断 {'->'} 生成可执行优化计划
+        </p>
+
+        {/* 模式切换 */}
+        <div className="flex items-center justify-center gap-2 mt-4">
+          <button
+            onClick={() => setMode('quick')}
+            className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all ${
+              mode === 'quick'
+                ? 'bg-gradient-to-r from-indigo-500 to-purple-500 text-white shadow-md'
+                : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+            }`}
+          >
+            <Zap size={12} className="inline mr-1"/> 快速复盘
+          </button>
+          <button
+            onClick={() => setMode('pro')}
+            className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all ${
+              mode === 'pro'
+                ? 'bg-gradient-to-r from-indigo-500 to-purple-500 text-white shadow-md'
+                : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+            }`}
+          >
+            <SlidersHorizontal size={12} className="inline mr-1"/> 专业复盘
+          </button>
+        </div>
+      </div>
+
+      {renderTypeSelector()}
+      {typeConfig && renderSourceSelector()}
+
+      {typeConfig && (
+        <div className="space-y-4">
+          {/* 核心模块：始终展开 */}
+          {renderFunnel()}
+          {renderAIDiagnosis()}
+
+          {/* 高级模块：默认折叠 */}
+          {mode === 'pro' && (
+            <>
+              {renderComparison()}
+              {renderAttribution()}
+              {renderOptimizationPlan()}
+            </>
+          )}
+
+          {mode === 'quick' && (
+            <button
+              onClick={() => setShowAdvanced(!showAdvanced)}
+              className="w-full py-3 rounded-xl border border-dashed border-slate-300 text-slate-500 text-sm hover:border-indigo-300 hover:text-indigo-500 transition-colors"
+            >
+              {showAdvanced ? '收起高级模块' : '我想补充更多细节'}
+            </button>
+          )}
+
+          {showAdvanced && (
+            <div className="space-y-4">
+              {renderComparison()}
+              {renderAttribution()}
+              {renderOptimizationPlan()}
+            </div>
+          )}
+
+          {/* 执行与体验（始终显示但可折叠） */}
+          {renderExecution()}
+        </div>
+      )}
+
+      <StreamingOutput content={output} isLoading={loading} />
+
+      {typeConfig && (
+        <KnowledgeDebugPanel
+          taskType="review"
+          activityType={selectedTypeKey}
+          query={`${selectedTypeKey} 复盘分析`}
+        />
+      )}
+
+      {renderPasteModal()}
+
+      {/* 底部固定操作区 */}
+      {typeConfig && (
+        <div className="fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-sm border-t border-slate-200 px-4 py-3 z-40">
+          <div className="max-w-3xl mx-auto flex items-center gap-4">
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <div className={`w-2 h-2 rounded-full ${
+                  readinessInfo.level === 'excellent' ? 'bg-emerald-500' :
+                  readinessInfo.level === 'good' ? 'bg-amber-500' :
+                  readinessInfo.level === 'basic' ? 'bg-blue-500' : 'bg-slate-300'
+                }`} />
+                <span className="text-xs text-slate-500 truncate">
+                  {readinessInfo.level === 'excellent' && '数据充分，可以生成了'}
+                  {readinessInfo.level === 'good' && '可以生成初稿'}
+                  {readinessInfo.level === 'basic' && '填写核心数据即可生成'}
+                  {readinessInfo.level === 'empty' && '请先填写活动名称和执行数据'}
+                </span>
+              </div>
+            </div>
+            <button
+              onClick={handleGenerate}
+              disabled={loading || !universalData.activity_name?.trim() || !Object.values(metricsData).some(v => v?.trim())}
+              className={`flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold transition-all ${
+                loading || !universalData.activity_name?.trim() || !Object.values(metricsData).some(v => v?.trim())
+                  ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                  : 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-lg shadow-emerald-200 hover:shadow-xl hover:scale-[1.02]'
+              }`}
+            >
+              {loading ? <Loader2 size={16} className="animate-spin" /> : <ClipboardList size={16} />}
+              {loading ? 'AI 分析中...' : '生成复盘'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+
+// ==================== 导出 ====================
+
+export default ReviewPage
